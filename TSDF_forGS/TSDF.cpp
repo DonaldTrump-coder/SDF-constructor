@@ -1,4 +1,14 @@
 #include "TSDF.h"
+#include <string>
+#include <fstream>
+
+void writefile(std::string content)
+{
+    std::string filepath = "Log.txt";
+    std::ofstream file(filepath, std::ios::app | std::ios::out);
+    file << content << std::endl;
+    file.close();
+}
 
 Grids::Grids(float xmin, float ymin, float zmin, float xmax, float ymax, float zmax, float voxel_size)
 {
@@ -110,11 +120,11 @@ void Grids::Gaussian_Integration(Gaussian& gs, float vox_scale)
         //return;
     float min_scale = std::min(gs.scale.x,gs.scale.y);
     float scale=std::max(gs.scale.x,gs.scale.y); //get the scale to calculate for the vertices
-    if(scale>3)
-        scale = 2.5;
-    if(min_scale>2.5)
-        scale = 2.5;
-    int index_scale=(int)(scale/voxel_size+3);
+    if(scale>0.2)
+        return;
+    if(min_scale>0.1)
+        scale = 0.1;
+    int index_scale=(int)(scale/voxel_size+2);
     int x=(int)((gs.means.x-xmin)/voxel_size+0.5);
     int y=(int)((gs.means.y-ymin)/voxel_size+0.5);
     int z=(int)((gs.means.z-zmin)/voxel_size+0.5);//nearest Vertex for Gaussian
@@ -139,7 +149,7 @@ void Grids::Gaussian_Integration(Gaussian& gs, float vox_scale)
                 float u_scale = abs(dot(gs.u , vect));
                 float v_scale = abs(dot(gs.v , vect));
                 float normalized_dist = (u_scale/gs.scale.x)*(u_scale/gs.scale.x)+(v_scale/gs.scale.y)*(v_scale/gs.scale.y);
-                if(normalized_dist>13*vox_scale)//temporary parameters
+                if(normalized_dist>2*vox_scale)//temporary parameters
                     continue; //the Vertex is out of bound of the Gaussian
                 float weight = exp(gs.opacity)-1;
                 //float weight =1;
@@ -453,9 +463,9 @@ void Grids::add_Plane_Lines(std::vector<Line*>& lines, Plane plane)
                       plane.vert2->z,
                       plane.vert4->tsdf,
                       plane.vert2->tsdf);
-        line1->R=(plane.vert2->R+plane.vert4->R+plane.vert3->R)/3;
-        line1->G=(plane.vert2->G+plane.vert4->G+plane.vert3->G)/3;
-        line1->B=(plane.vert2->B+plane.vert4->B+plane.vert3->B)/3;
+        line2->R=(plane.vert2->R+plane.vert4->R+plane.vert3->R)/3;
+        line2->G=(plane.vert2->G+plane.vert4->G+plane.vert3->G)/3;
+        line2->B=(plane.vert2->B+plane.vert4->B+plane.vert3->B)/3;
         lines.push_back(line2);
         return;
     }
@@ -656,21 +666,22 @@ void Grids::clear_Voxel(Voxel& voxel)
 
 bool Grids::seen(Voxel& voxel)
 {
-    if(voxel.vert1->seen==0 || voxel.vert1->weight<1.55)
+    //writefile(std::to_string(voxel.vert1->weight));
+    if(voxel.vert1->seen==0 || voxel.vert1->weight<0.5)
         return 0;
-    if(voxel.vert2->seen==0 || voxel.vert2->weight<1.55)
+    if(voxel.vert2->seen==0 || voxel.vert2->weight<0.5)
         return 0;
-    if(voxel.vert3->seen==0 || voxel.vert3->weight<1.55)
+    if(voxel.vert3->seen==0 || voxel.vert3->weight<0.5)
         return 0;
-    if(voxel.vert4->seen==0 || voxel.vert4->weight<1.55)
+    if(voxel.vert4->seen==0 || voxel.vert4->weight<0.5)
         return 0;
-    if(voxel.vert5->seen==0 || voxel.vert5->weight<1.55)
+    if(voxel.vert5->seen==0 || voxel.vert5->weight<0.5)
         return 0;
-    if(voxel.vert6->seen==0 || voxel.vert6->weight<1.55)
+    if(voxel.vert6->seen==0 || voxel.vert6->weight<0.5)
         return 0;
-    if(voxel.vert7->seen==0 || voxel.vert7->weight<1.55)
+    if(voxel.vert7->seen==0 || voxel.vert7->weight<0.5)
         return 0;
-    if(voxel.vert8->seen==0 || voxel.vert8->weight<1.55)
+    if(voxel.vert8->seen==0 || voxel.vert8->weight<0.5)
         return 0;
     return 1;
 }
