@@ -18,7 +18,7 @@ os.path.dirname(os.path.abspath(__file__))
 setup(
     name="meshing_surfel_rasterization",
     packages=['meshing_surfel_rasterization',
-              'TSDF_forGS' # 新增的包
+              'TSDF_forGS' # new package for SDF
               ],
     version='0.0.7',
     ext_modules=[
@@ -45,7 +45,7 @@ setup(
                      ],
             include_dirs=[
                 pybind11.get_include(),
-                os.path.join(os.path.dirname(os.path.abspath(__file__)), "third_party/glm/") # 添加第三方库glm
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "third_party/glm/")
                 ],
             extra_compile_args=['-fopenmp'],
             extra_link_args=['-fopenmp']

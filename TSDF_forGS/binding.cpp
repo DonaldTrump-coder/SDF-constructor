@@ -26,39 +26,6 @@ PYBIND11_MODULE(_C,m)
          py::arg("sdf_trunc"),
          py::arg("depth_trunc")
     )
-    .def("TSDF_Integration",
-         [](TSDF &tsdf,
-            py::array_t<double> K_np,
-            py::array_t<double> Rt_np,
-            py::array_t<float> red_np,
-            py::array_t<float> green_np,
-            py::array_t<float> blue_np,
-            py::array_t<float> depth_np,
-            py::array_t<float> weight_np,
-            int width,
-            int height)
-        {
-            glm::mat3 K=np_to_glm3(K_np);
-            glm::mat4x3 Rt = np_to_glm4x3(Rt_np);
-            
-            float* red=np_to_array1d(red_np);
-            float* green=np_to_array1d(green_np);
-            float* blue=np_to_array1d(blue_np);
-            float* depth=np_to_array1d(depth_np);
-            float* weight=np_to_array1d(weight_np);
-
-            tsdf.TSDF_Integration(K, Rt, red, green, blue, depth, weight, width, height);
-        },
-         py::arg("K"),
-         py::arg("Rt"),
-         py::arg("red_map"),
-         py::arg("green_map"),
-         py::arg("blue_map"),
-         py::arg("depth_map"),
-         py::arg("weight_map"),
-         py::arg("width"),
-         py::arg("height")
-        )
     .def("Gaussian_Integration",
         [](TSDF &tsdf,
         pybind11::array_t<float> means_np,
@@ -140,6 +107,5 @@ float* np_to_array1d(pybind11::array_t<float> arr)
     auto buf = arr.request();
     if (buf.ndim != 2) throw std::runtime_error("Expected 2D array");
 
-    // 直接返回 NumPy 内部连续内存指针
     return static_cast<float*>(buf.ptr);
 }

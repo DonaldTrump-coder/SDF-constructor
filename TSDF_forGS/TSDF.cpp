@@ -18,35 +18,47 @@ Grids::Grids(float xmin, float ymin, float zmin, float xmax, float ymax, float z
     float dz=zmax-zmin;
     x_length=(int)(dx/voxel_size)+1;
     y_length=(int)(dy/voxel_size)+1;
-    z_length=(int)(dz/voxel_size)+1;//确定格网各方向的格网个数
+    z_length=(int)(dz/voxel_size)+1;
     this->xmin=xmin;
     this->ymin=ymin;
     this->zmin=zmin;
-    vertices=new Vertex[(x_length+1)*(y_length+1)*(z_length+1)];
-    //index vertices[i,j,k]: vertices[i*(y_length+1)*(z_length+1) + j*(z_length+1) + k]
-    #pragma omp parallel for collapse(3)// Accelerate
-    for(int i=0;i<x_length+1;i++)
-    {
-        for(int j=0;j<y_length+1;j++)
-        {
-            for(int k=0;k<z_length+1;k++)
-            {
-                get_vertex(i,j,k)->x=xmin+i*voxel_size;
-                get_vertex(i,j,k)->y=ymin+j*voxel_size;
-                get_vertex(i,j,k)->z=zmin+k*voxel_size;
-            }
-        }
-    }
-}
-
-Grids::~Grids()
-{
-    delete[] vertices;
 }
 
 Vertex* Grids::get_vertex(int i, int j, int k)
 {
-    return &vertices[i*(y_length+1)*(z_length+1) + j*(z_length+1) + k];
+    int bi = i / BLOCK_DIM, bj = j / BLOCK_DIM, bk = k / BLOCK_DIM;
+    uint64_t key = make_block_key(bi, bj, bk);
+
+    {
+        std::lock_guard<std::mutex> lock(block_mutex);
+        auto it = blocks.find(key);
+        if (it != blocks.end())
+        {
+            return &it->second->vertices[i - bi*BLOCK_DIM][j - bj*BLOCK_DIM][k - bk*BLOCK_DIM];
+        }
+    }
+
+    auto blk = std::make_unique<VertexBlock>();
+    int b0 = bi * BLOCK_DIM, b1 = bj * BLOCK_DIM, b2 = bk * BLOCK_DIM;
+    for (int di = 0; di <= BLOCK_DIM; di++)
+    {
+        float x = xmin + (b0 + di) * voxel_size;
+        for (int dj = 0; dj <= BLOCK_DIM; dj++)
+        {
+            float y = ymin + (b1 + dj) * voxel_size;
+            for (int dk = 0; dk <= BLOCK_DIM; dk++)
+            {
+                Vertex* v = &blk->vertices[di][dj][dk];
+                v->x = x;
+                v->y = y;
+                v->z = zmin + (b2 + dk) * voxel_size;
+            }
+        }
+    }
+    
+    std::lock_guard<std::mutex> lock(block_mutex);
+    auto it = blocks.emplace(key, std::move(blk)).first;
+    return &it->second->vertices[i - b0][j - b1][k - b2];
 }
 
 void Grids::Set_Param(float sdf_trunc, float depth_trunc)
@@ -54,62 +66,6 @@ void Grids::Set_Param(float sdf_trunc, float depth_trunc)
     this->sdf_trunc=sdf_trunc;
     this->depth_trunc=depth_trunc;
     this->back_sdf_trunc=sdf_trunc*0.5;
-}
-
-void Grids::TSDF_Integration(const glm::mat3 K, //Inner Matrix of camera(3×3)
-                             const glm::mat4x3 Rt,//Outer Matrix of camera(3×4)
-                             float* red_map,
-                             float* green_map,
-                             float* blue_map,
-                             float* depth_map, //depth map of camera
-                             float* weight_map, // weight map of camera
-                             int width,
-                             int height
-                            )
-{
-    glm::mat4x3 P=K*Rt;
-    #pragma omp parallel for collapse(3)
-    for(int i=0;i<x_length+1;i++)
-    {
-        for(int j=0;j<y_length+1;j++)
-        {
-            for(int k=0;k<z_length+1;k++)
-            {
-                Vertex* v=get_vertex(i,j,k);// The vertex to be projected
-                glm::vec2 uv=projectPointToPixel(v->x, v->y, v->z, P);// The 2D coordinate of the vertex on the image
-                if(uv.x<0||uv.x>(width-1)||uv.y<0||uv.y>(height-1))
-                {
-                    continue;// if not in the image, pass the vertex
-                }
-                glm::vec3 camera_P=Rt*glm::vec4(v->x, v->y, v->z, 1.0);
-                if(camera_P.z<0)
-                {
-                    continue;// if behind the image, pass the vertex
-                }
-                float depth=get_value(depth_map,uv.x,uv.y,width,height);// surface depth from the depth map
-                float weight=get_value(weight_map,uv.x,uv.y,width,height);
-                float red=get_value(red_map, uv.x,uv.y,width,height);
-                float green=get_value(green_map, uv.x,uv.y,width,height);
-                float blue=get_value(blue_map, uv.x,uv.y,width,height);
-                if(depth>depth_trunc)
-                {
-                    continue;
-                }
-                float sdf=depth-camera_P.z;// sdf>0: front of the surface; sdf<0: behind the surface
-                if (sdf > 2*sdf_trunc || sdf < -2*back_sdf_trunc) 
-                {
-                    continue;
-                }
-                float tsdf = std::clamp(sdf, -back_sdf_trunc, sdf_trunc);
-                v->tsdf = (v->weight * v->tsdf + tsdf*weight) / (v->weight + weight);
-                v->R = (v->weight * v->R + red*weight) / (v->weight + weight);
-                v->G = (v->weight * v->G + green*weight) / (v->weight + weight);
-                v->B = (v->weight * v->B + blue*weight) / (v->weight + weight);
-                v->weight += weight;
-                v->seen=1;
-            }
-        }
-    }
 }
 
 void Grids::Gaussian_Integration(Gaussian& gs, float vox_scale)
@@ -120,15 +76,18 @@ void Grids::Gaussian_Integration(Gaussian& gs, float vox_scale)
         //return;
     float min_scale = std::min(gs.scale.x,gs.scale.y);
     float scale=std::max(gs.scale.x,gs.scale.y); //get the scale to calculate for the vertices
-    if(scale>0.2)
+    if(scale>0.8)
         return;
-    if(min_scale>0.1)
-        scale = 0.1;
+    if(min_scale>0.3)
+        scale = 0.3;
     int index_scale=(int)(scale/voxel_size+2);
     int x=(int)((gs.means.x-xmin)/voxel_size+0.5);
     int y=(int)((gs.means.y-ymin)/voxel_size+0.5);
     int z=(int)((gs.means.z-zmin)/voxel_size+0.5);//nearest Vertex for Gaussian
 
+    gs.u = normalize(gs.u);
+    gs.v = normalize(gs.v);
+    gs.normal = normalize(gs.normal);
     #pragma omp parallel for collapse(3)
     for(int i=x-index_scale;i<x+index_scale;i++)
     {
@@ -144,19 +103,16 @@ void Grids::Gaussian_Integration(Gaussian& gs, float vox_scale)
                     continue;
                 Vertex* vert=get_vertex(i,j,k);// The vertex to be projected
                 glm::vec3 vect(vert->x-gs.means.x , vert->y-gs.means.y , vert->z-gs.means.z); //The vector from Gaussian center to Vertex
-                gs.u = normalize(gs.u);
-                gs.v = normalize(gs.v);
                 float u_scale = abs(dot(gs.u , vect));
                 float v_scale = abs(dot(gs.v , vect));
                 float normalized_dist = (u_scale/gs.scale.x)*(u_scale/gs.scale.x)+(v_scale/gs.scale.y)*(v_scale/gs.scale.y);
-                if(normalized_dist>2*vox_scale)//temporary parameters
+                if(normalized_dist>9*vox_scale)//temporary parameters
                     continue; //the Vertex is out of bound of the Gaussian
                 float weight = exp(gs.opacity)-1;
                 //float weight =1;
                 //if(weight<0.0001)
                     //continue;
                 
-                gs.normal = normalize(gs.normal);
                 float GaussianDF = dot(vect , gs.normal);
                 if(abs(GaussianDF) > vox_scale * voxel_size*sqrt(3))
                 {
@@ -170,8 +126,8 @@ void Grids::Gaussian_Integration(Gaussian& gs, float vox_scale)
                         continue;
                     }
                 }
-                float tGaussianDF = std::clamp(GaussianDF, -sdf_trunc, sdf_trunc);
-                //float tGaussianDF = GaussianDF;
+                //float tGaussianDF = std::clamp(GaussianDF, -sdf_trunc, sdf_trunc);
+                float tGaussianDF = GaussianDF;
 
                 vert->tsdf = (vert->weight*vert->tsdf + tGaussianDF*weight) / (vert->weight + weight);
                 vert->R = (vert->weight*vert->R + gs.R*weight) / (vert->weight + weight);
@@ -273,383 +229,150 @@ void Grids::get_Voxel_Planes(Voxel& voxel, Plane& front, Plane& back, Plane& lef
 
 void Grids::add_Plane_Lines(std::vector<Line*>& lines, Plane plane)
 {
-    if(plane.vert1->tsdf>=0 && plane.vert2->tsdf>=0 && plane.vert3->tsdf>=0 && plane.vert4->tsdf>=0)
-    {
-        return;
-    }
-    if(plane.vert1->tsdf<0 && plane.vert2->tsdf<0 && plane.vert3->tsdf<0 && plane.vert4->tsdf<0)
-    {
-        return;
-    }
+    /*
+    vert3(bit3) --- vert4(bit2)
+    |               |
+    vert1(bit0) --- vert2(bit1)
+    */
+    int mask = (plane.vert1->tsdf >= 0)
+             | (plane.vert2->tsdf >= 0) << 1
+             | (plane.vert4->tsdf >= 0) << 2
+             | (plane.vert3->tsdf >= 0) << 3;
+    if (mask == 0 || mask == 15) return;
+    if (mask > 7) mask = 15 - mask;
 
-    if((plane.vert1->tsdf>=0 && plane.vert2->tsdf<0 && plane.vert3->tsdf<0 && plane.vert4->tsdf<0) || (plane.vert1->tsdf<0 && plane.vert2->tsdf>=0 && plane.vert3->tsdf>=0 && plane.vert4->tsdf>=0))
-    {
-        Line* line1=new Line;
-        Linear_Interp(line1->starting_x,
-                      line1->starting_y,
-                      line1->starting_z,
-                      plane.vert1->x,
-                      plane.vert1->y,
-                      plane.vert1->z,
-                      plane.vert3->x,
-                      plane.vert3->y,
-                      plane.vert3->z,
-                      plane.vert1->tsdf,
-                      plane.vert3->tsdf);
+    struct { Vertex *a, *b; } E[4] = { // 4 Edges
+        {plane.vert1, plane.vert2},  // E0: 1->2
+        {plane.vert2, plane.vert4},  // E1: 2->4
+        {plane.vert4, plane.vert3},  // E2: 4->3
+        {plane.vert3, plane.vert1}   // E3: 3->1
+    };
 
-        Linear_Interp(line1->ending_x,
-                      line1->ending_y,
-                      line1->ending_z,
-                      plane.vert1->x,
-                      plane.vert1->y,
-                      plane.vert1->z,
-                      plane.vert2->x,
-                      plane.vert2->y,
-                      plane.vert2->z,
-                      plane.vert1->tsdf,
-                      plane.vert2->tsdf);
-        line1->R=(plane.vert1->R+plane.vert2->R+plane.vert3->R)/3;
-        line1->G=(plane.vert1->G+plane.vert2->G+plane.vert3->G)/3;
-        line1->B=(plane.vert1->B+plane.vert2->B+plane.vert3->B)/3;
-        lines.push_back(line1);
-        return;
-    }
+    // Look-up table
+    static const int8_t T[8][4] = {
+        {},                   // 0
+        {0, 3, -1},           // 1
+        {0, 1, -1},           // 2
+        {3, 1, -1},           // 3
+        {1, 2, -1},           // 4
+        {0, 3, 1, 2},         // 5  (2 lines)
+        {0, 2, -1},           // 6
+        {2, 3, -1},           // 7
+    };
+    float R = (plane.vert1->R + plane.vert2->R + plane.vert3->R + plane.vert4->R) * 0.25f;
+    float G = (plane.vert1->G + plane.vert2->G + plane.vert3->G + plane.vert4->G) * 0.25f;
+    float B = (plane.vert1->B + plane.vert2->B + plane.vert3->B + plane.vert4->B) * 0.25f;
 
-    if((plane.vert3->tsdf>=0 && plane.vert2->tsdf<0 && plane.vert1->tsdf<0 && plane.vert4->tsdf<0) || (plane.vert3->tsdf<0 && plane.vert2->tsdf>=0 && plane.vert1->tsdf>=0 && plane.vert4->tsdf>=0))
+    for (int n = 0; n < 2; n++)
     {
-        Line* line1=new Line;
-        Linear_Interp(line1->starting_x,
-                      line1->starting_y,
-                      line1->starting_z,
-                      plane.vert1->x,
-                      plane.vert1->y,
-                      plane.vert1->z,
-                      plane.vert3->x,
-                      plane.vert3->y,
-                      plane.vert3->z,
-                      plane.vert1->tsdf,
-                      plane.vert3->tsdf);
-        Linear_Interp(line1->ending_x,
-                      line1->ending_y,
-                      line1->ending_z,
-                      plane.vert3->x,
-                      plane.vert3->y,
-                      plane.vert3->z,
-                      plane.vert4->x,
-                      plane.vert4->y,
-                      plane.vert4->z,
-                      plane.vert3->tsdf,
-                      plane.vert4->tsdf);
-        line1->R=(plane.vert1->R+plane.vert4->R+plane.vert3->R)/3;
-        line1->G=(plane.vert1->G+plane.vert4->G+plane.vert3->G)/3;
-        line1->B=(plane.vert1->B+plane.vert4->B+plane.vert3->B)/3;
-        lines.push_back(line1);
-        return;
-    }
-
-    if((plane.vert4->tsdf>=0 && plane.vert2->tsdf<0 && plane.vert1->tsdf<0 && plane.vert3->tsdf<0) || (plane.vert4->tsdf<0 && plane.vert2->tsdf>=0 && plane.vert1->tsdf>=0 && plane.vert3->tsdf>=0))
-    {
-        Line* line1=new Line;
-        Linear_Interp(line1->starting_x,
-                      line1->starting_y,
-                      line1->starting_z,
-                      plane.vert3->x,
-                      plane.vert3->y,
-                      plane.vert3->z,
-                      plane.vert4->x,
-                      plane.vert4->y,
-                      plane.vert4->z,
-                      plane.vert3->tsdf,
-                      plane.vert4->tsdf);
-        Linear_Interp(line1->ending_x,
-                      line1->ending_y,
-                      line1->ending_z,
-                      plane.vert2->x,
-                      plane.vert2->y,
-                      plane.vert2->z,
-                      plane.vert4->x,
-                      plane.vert4->y,
-                      plane.vert4->z,
-                      plane.vert2->tsdf,
-                      plane.vert4->tsdf);
-        line1->R=(plane.vert2->R+plane.vert4->R+plane.vert3->R)/3;
-        line1->G=(plane.vert2->G+plane.vert4->G+plane.vert3->G)/3;
-        line1->B=(plane.vert2->B+plane.vert4->B+plane.vert3->B)/3;
-        lines.push_back(line1);
-        return;
-    }
-
-    if((plane.vert2->tsdf>=0 && plane.vert4->tsdf<0 && plane.vert1->tsdf<0 && plane.vert3->tsdf<0) || (plane.vert2->tsdf<0 && plane.vert4->tsdf>=0 && plane.vert1->tsdf>=0 && plane.vert3->tsdf>=0))
-    {
-        Line* line1=new Line;
-        Linear_Interp(line1->starting_x,
-                      line1->starting_y,
-                      line1->starting_z,
-                      plane.vert1->x,
-                      plane.vert1->y,
-                      plane.vert1->z,
-                      plane.vert2->x,
-                      plane.vert2->y,
-                      plane.vert2->z,
-                      plane.vert1->tsdf,
-                      plane.vert2->tsdf);
-        Linear_Interp(line1->ending_x,
-                      line1->ending_y,
-                      line1->ending_z,
-                      plane.vert2->x,
-                      plane.vert2->y,
-                      plane.vert2->z,
-                      plane.vert4->x,
-                      plane.vert4->y,
-                      plane.vert4->z,
-                      plane.vert2->tsdf,
-                      plane.vert4->tsdf);
-        line1->R=(plane.vert1->R+plane.vert4->R+plane.vert2->R)/3;
-        line1->G=(plane.vert1->G+plane.vert4->G+plane.vert2->G)/3;
-        line1->B=(plane.vert1->B+plane.vert4->B+plane.vert2->B)/3;
-        lines.push_back(line1);
-        return;
-    }
-
-    if((plane.vert1->tsdf>=0 && plane.vert4->tsdf>=0 && plane.vert2->tsdf<0 && plane.vert3->tsdf<0) || (plane.vert1->tsdf<0 && plane.vert4->tsdf<0 && plane.vert2->tsdf>=0 && plane.vert3->tsdf>=0))
-    {
-        Line* line1=new Line;
-        Line* line2=new Line;
-        Linear_Interp(line1->starting_x,
-                      line1->starting_y,
-                      line1->starting_z,
-                      plane.vert1->x,
-                      plane.vert1->y,
-                      plane.vert1->z,
-                      plane.vert3->x,
-                      plane.vert3->y,
-                      plane.vert3->z,
-                      plane.vert1->tsdf,
-                      plane.vert3->tsdf);
-        Linear_Interp(line1->ending_x,
-                      line1->ending_y,
-                      line1->ending_z,
-                      plane.vert1->x,
-                      plane.vert1->y,
-                      plane.vert1->z,
-                      plane.vert2->x,
-                      plane.vert2->y,
-                      plane.vert2->z,
-                      plane.vert1->tsdf,
-                      plane.vert2->tsdf);
-        line1->R=(plane.vert1->R+plane.vert2->R+plane.vert3->R)/3;
-        line1->G=(plane.vert1->G+plane.vert2->G+plane.vert3->G)/3;
-        line1->B=(plane.vert1->B+plane.vert2->B+plane.vert3->B)/3;
-        lines.push_back(line1);
-        Linear_Interp(line2->starting_x,
-                      line2->starting_y,
-                      line2->starting_z,
-                      plane.vert4->x,
-                      plane.vert4->y,
-                      plane.vert4->z,
-                      plane.vert3->x,
-                      plane.vert3->y,
-                      plane.vert3->z,
-                      plane.vert4->tsdf,
-                      plane.vert3->tsdf);
-        Linear_Interp(line2->ending_x,
-                      line2->ending_y,
-                      line2->ending_z,
-                      plane.vert4->x,
-                      plane.vert4->y,
-                      plane.vert4->z,
-                      plane.vert2->x,
-                      plane.vert2->y,
-                      plane.vert2->z,
-                      plane.vert4->tsdf,
-                      plane.vert2->tsdf);
-        line2->R=(plane.vert2->R+plane.vert4->R+plane.vert3->R)/3;
-        line2->G=(plane.vert2->G+plane.vert4->G+plane.vert3->G)/3;
-        line2->B=(plane.vert2->B+plane.vert4->B+plane.vert3->B)/3;
-        lines.push_back(line2);
-        return;
-    }
-
-    if((plane.vert1->tsdf>=0 && plane.vert3->tsdf>=0 && plane.vert2->tsdf<0 && plane.vert4->tsdf<0) || (plane.vert1->tsdf<0 && plane.vert3->tsdf<0 && plane.vert2->tsdf>=0 && plane.vert4->tsdf>=0))
-    {
-        Line* line1=new Line;
-        Linear_Interp(line1->starting_x,
-                      line1->starting_y,
-                      line1->starting_z,
-                      plane.vert4->x,
-                      plane.vert4->y,
-                      plane.vert4->z,
-                      plane.vert3->x,
-                      plane.vert3->y,
-                      plane.vert3->z,
-                      plane.vert4->tsdf,
-                      plane.vert3->tsdf);
-        Linear_Interp(line1->ending_x,
-                      line1->ending_y,
-                      line1->ending_z,
-                      plane.vert1->x,
-                      plane.vert1->y,
-                      plane.vert1->z,
-                      plane.vert2->x,
-                      plane.vert2->y,
-                      plane.vert2->z,
-                      plane.vert1->tsdf,
-                      plane.vert2->tsdf);
-        line1->R=(plane.vert1->R+plane.vert2->R+plane.vert4->R+plane.vert3->R)/4;
-        line1->G=(plane.vert1->G+plane.vert2->G+plane.vert4->G+plane.vert3->G)/4;
-        line1->B=(plane.vert1->B+plane.vert2->B+plane.vert4->B+plane.vert3->B)/4;
-        lines.push_back(line1);
-        return;
-    }
-
-    if((plane.vert3->tsdf>=0 && plane.vert4->tsdf>=0 && plane.vert1->tsdf<0 && plane.vert2->tsdf<0) || (plane.vert3->tsdf<0 && plane.vert4->tsdf<0 && plane.vert1->tsdf>=0 && plane.vert2->tsdf>=0))
-    {
-        Line* line1=new Line;
-        Linear_Interp(line1->starting_x,
-                      line1->starting_y,
-                      line1->starting_z,
-                      plane.vert1->x,
-                      plane.vert1->y,
-                      plane.vert1->z,
-                      plane.vert3->x,
-                      plane.vert3->y,
-                      plane.vert3->z,
-                      plane.vert1->tsdf,
-                      plane.vert3->tsdf);
-        Linear_Interp(line1->ending_x,
-                      line1->ending_y,
-                      line1->ending_z,
-                      plane.vert4->x,
-                      plane.vert4->y,
-                      plane.vert4->z,
-                      plane.vert2->x,
-                      plane.vert2->y,
-                      plane.vert2->z,
-                      plane.vert4->tsdf,
-                      plane.vert2->tsdf);
-        line1->R=(plane.vert1->R+plane.vert2->R+plane.vert4->R+plane.vert3->R)/4;
-        line1->G=(plane.vert1->G+plane.vert2->G+plane.vert4->G+plane.vert3->G)/4;
-        line1->B=(plane.vert1->B+plane.vert2->B+plane.vert4->B+plane.vert3->B)/4;
-        lines.push_back(line1);
-        return;
+        int e1 = T[mask][n * 2];
+        int e2 = T[mask][n * 2 + 1];
+        if (e1 < 0) break;
+        Line* line = new Line;
+        auto interp = [](float& x, float& y, float& z,
+                         Vertex* a, Vertex* b)
+        {
+            float t = a->tsdf / (a->tsdf - b->tsdf);  // sdf 0 iso-surface
+            x = a->x + t * (b->x - a->x);
+            y = a->y + t * (b->y - a->y);
+            z = a->z + t * (b->z - a->z);
+        };
+        interp(line->starting_x, line->starting_y, line->starting_z, E[e1].a, E[e1].b);
+        interp(line->ending_x, line->ending_y, line->ending_z, E[e2].a, E[e2].b);
+        line->R = R;
+        line->G = G;
+        line->B = B;
+        lines.push_back(line);
     }
 }
 
 void Grids::Searching_for_Triangles(std::vector<Point>& points, std::vector<Triangle>& triangles, std::vector<Color>& colors, std::vector<Line*>& lines)
 {
-    size_t lines_num=lines.size();
-    size_t points_num=points.size();
-    if(lines_num==0)
+    size_t lines_num = lines.size();
+    if(lines_num == 0)
         return;
-    std::vector<Point> temp_points;
-    bool finished=0;
-    Point starting;
-    Point ending;
-    while(finished==0)
+
+    size_t points_num = points.size();
+    size_t remaining = lines_num;
+    constexpr float eps2 = 1e-6f; // 0.001²
+    
+    std::vector<Point> ring;
+    while(remaining > 0)
     {
-        temp_points.clear();
+        Line* seed = nullptr;
         for(size_t i=0;i<lines_num;i++)
         {
-            if(lines[i]->added==0)
+            if (!lines[i]->added)
             {
-                starting.x=lines[i]->starting_x;
-                starting.y=lines[i]->starting_y;
-                starting.z=lines[i]->starting_z;
-                starting.index=points_num;
-                points_num++;
-                ending.x=lines[i]->ending_x;
-                ending.y=lines[i]->ending_y;
-                ending.z=lines[i]->ending_z;
-                ending.index=points_num;
-                points_num++;
-
-                points.push_back(starting);
-                points.push_back(ending);
-                colors.push_back(Color(lines[i]->R,lines[i]->G,lines[i]->B));
-                colors.push_back(Color(lines[i]->R,lines[i]->G,lines[i]->B));
-                temp_points.push_back(starting);
-                temp_points.push_back(ending);
-                lines[i]->added=1;
-
+                seed = lines[i];
                 break;
             }
-        }
-        bool matched = 0;
-        while(matched==0)
+        } // find the first unadded line as seed
+        ring.clear();
+        Point start, end;
+        auto push_point = [&](float x, float y, float z)
         {
-            bool extended=false;//whether find the next line
-            for(size_t i=0;i<lines_num;i++)
+            Point p{x, y, z, points_num++};
+            points.push_back(p);
+            ring.push_back(p);
+            return p;
+        };
+        start = push_point(seed->starting_x, seed->starting_y, seed->starting_z);
+        end = push_point(seed->ending_x, seed->ending_y, seed->ending_z);
+        colors.emplace_back(seed->R, seed->G, seed->B);
+        colors.emplace_back(seed->R, seed->G, seed->B);
+        seed->added = 1;
+        remaining--;
+
+        bool closed = false;
+        while (!closed)
+        {
+            bool found = false;
+            auto try_connect = [&](Line* L,
+                                   float match_x, float match_y, float match_z,
+                                   float next_x, float next_y, float next_z) -> bool
             {
-                if(lines[i]->added==1)
+                float dx = end.x - match_x;
+                float dy = end.y - match_y;
+                float dz = end.z - match_z;
+                if (dx * dx + dy * dy + dz * dz >= eps2) return false;
+                float sx = start.x - next_x;
+                float sy = start.y - next_y;
+                float sz = start.z - next_z;
+                if (sx * sx + sy * sy + sz * sz < eps2) {
+                    closed = true;
+                    L->added = 1;
+                    remaining--;
+                    return true;
+                }
+                end = push_point(next_x, next_y, next_z);
+                colors.emplace_back(L->R, L->G, L->B);
+                L->added = 1;
+                remaining--;
+                return true;
+            };
+
+            for (size_t i = 0; i < lines_num; i++)
+            {
+                if (lines[i]->added)
                     continue;
-
-                if(get_dist(ending.x, ending.y, ending.z, lines[i]->starting_x, lines[i]->starting_y, lines[i]->starting_z)<0.001)
-                {
-                    ending.x=lines[i]->ending_x;
-                    ending.y=lines[i]->ending_y;
-                    ending.z=lines[i]->ending_z;
-                    if(get_dist(ending.x,ending.y,ending.z,starting.x,starting.y,starting.z)<0.001)
-                    {
-                        //colors.push_back(Color(lines[i]->R,lines[i]->G,lines[i]->B));
-                        extended=true;
-                        matched=1;
-                        break;
-                    }
-                    ending.index=points_num;
-                    points_num++;
-                    points.push_back(ending);
-                    colors.push_back(Color(lines[i]->R,lines[i]->G,lines[i]->B));
-                    temp_points.push_back(ending);
-                    lines[i]->added=1;
-                    extended=true;
-                    break;
-                }
-
-                if(get_dist(ending.x, ending.y, ending.z, lines[i]->ending_x, lines[i]->ending_y, lines[i]->ending_z)<0.001)
-                {
-                    ending.x=lines[i]->starting_x;
-                    ending.y=lines[i]->starting_y;
-                    ending.z=lines[i]->starting_z;
-                    if(get_dist(ending.x,ending.y,ending.z,starting.x,starting.y,starting.z)<0.001)
-                    {
-                        //colors.push_back(Color(lines[i]->R,lines[i]->G,lines[i]->B));
-                        extended=true;
-                        matched=1;
-                        break;
-                    }
-                    ending.index=points_num;
-                    points_num++;
-                    points.push_back(ending);
-                    colors.push_back(Color(lines[i]->R,lines[i]->G,lines[i]->B));
-                    temp_points.push_back(ending);
-                    lines[i]->added=1;
-                    extended=true;
-                    break;
-                }
+                Line* L = lines[i];
+                if (try_connect(L, L->starting_x, L->starting_y, L->starting_z,
+                                   L->ending_x,   L->ending_y,   L->ending_z))
+                    { found = true; break; }
+                if (try_connect(L, L->ending_x, L->ending_y, L->ending_z,
+                                   L->starting_x, L->starting_y, L->starting_z))
+                    { found = true; break; }
             }
-            if(!extended)
-                break;
-        }
-        size_t temp_points_num=temp_points.size();
-        if(temp_points_num>3)
-        {
-            for(size_t i=0;i<temp_points_num-2;i++)
-            {
-                triangles.push_back(Triangle{temp_points[0].index,temp_points[i+1].index,temp_points[i+2].index});
-            }
-        }
-        else if(temp_points_num==3)
-        {
-            triangles.push_back(Triangle{temp_points[0].index,temp_points[1].index,temp_points[2].index});
+            if (!found) break;
         }
 
-        finished=1;
-        for(size_t i=0;i<lines_num;i++)
+        size_t k = ring.size();
+        if (k >= 3)
         {
-            if(lines[i]->added==0)
+            for (size_t i = 0; i < k - 2; i++)
             {
-                finished=0;
-                break;
+                triangles.push_back({ring[0].index, ring[i + 1].index, ring[i + 2].index});
             }
         }
     }
@@ -667,23 +390,75 @@ void Grids::clear_Voxel(Voxel& voxel)
 bool Grids::seen(Voxel& voxel)
 {
     //writefile(std::to_string(voxel.vert1->weight));
-    if(voxel.vert1->seen==0 || voxel.vert1->weight<0.5)
+    if(voxel.vert1->seen==0 || voxel.vert1->weight<0.05)
         return 0;
-    if(voxel.vert2->seen==0 || voxel.vert2->weight<0.5)
+    if(voxel.vert2->seen==0 || voxel.vert2->weight<0.05)
         return 0;
-    if(voxel.vert3->seen==0 || voxel.vert3->weight<0.5)
+    if(voxel.vert3->seen==0 || voxel.vert3->weight<0.05)
         return 0;
-    if(voxel.vert4->seen==0 || voxel.vert4->weight<0.5)
+    if(voxel.vert4->seen==0 || voxel.vert4->weight<0.05)
         return 0;
-    if(voxel.vert5->seen==0 || voxel.vert5->weight<0.5)
+    if(voxel.vert5->seen==0 || voxel.vert5->weight<0.05)
         return 0;
-    if(voxel.vert6->seen==0 || voxel.vert6->weight<0.5)
+    if(voxel.vert6->seen==0 || voxel.vert6->weight<0.05)
         return 0;
-    if(voxel.vert7->seen==0 || voxel.vert7->weight<0.5)
+    if(voxel.vert7->seen==0 || voxel.vert7->weight<0.05)
         return 0;
-    if(voxel.vert8->seen==0 || voxel.vert8->weight<0.5)
+    if(voxel.vert8->seen==0 || voxel.vert8->weight<0.05)
         return 0;
     return 1;
+}
+
+Vertex* Grids::get_vertex_ro(int i, int j, int k)
+{
+    if (i < 0 || i >= x_length || j < 0 || j >= y_length || k < 0 || k >= z_length)
+        return nullptr;
+    int bi = i / BLOCK_DIM, bj = j / BLOCK_DIM, bk = k / BLOCK_DIM;
+    uint64_t key = make_block_key(bi, bj, bk);
+    auto it = blocks.find(key);
+    if (it == blocks.end()) return nullptr;
+    return &it->second->vertices[i - bi * BLOCK_DIM][j - bj * BLOCK_DIM][k - bk * BLOCK_DIM];
+}
+
+void Grids::Smooth_TSDF(int iterations, float lambda)
+{
+    const int off[6][3] = {
+        {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
+    };
+
+    for (int iter = 0; iter < iterations; iter++) {
+        for (auto& [key, blk] : blocks) {
+            int bi = (int)((key >> 40) & 0xFFFFF);
+            int bj = (int)((key >> 20) & 0xFFFFF);
+            int bk = (int)(key & 0xFFFFF);
+            for (int di = 0; di <= BLOCK_DIM; di++) {
+                int i = bi * BLOCK_DIM + di;
+                if (i >= x_length) continue;
+                for (int dj = 0; dj <= BLOCK_DIM; dj++) {
+                    int j = bj * BLOCK_DIM + dj;
+                    if (j >= y_length) continue;
+                    for (int dk = 0; dk <= BLOCK_DIM; dk++) {
+                        int k = bk * BLOCK_DIM + dk;
+                        if (k >= z_length) continue;
+                        Vertex* v = &blk->vertices[di][dj][dk];
+                        if (v->weight < 0.00f) continue;
+                        float sum = v->tsdf;
+                        int count = 1;
+                        for (int d = 0; d < 6; d++) {
+                            Vertex* nb = get_vertex_ro(
+                                i + off[d][0], j + off[d][1], k + off[d][2]);
+                            if (nb && nb->weight >= 0.02f) {
+                                sum += nb->tsdf;
+                                count++;
+                            }
+                        }
+                        // Gauss-Seidel
+                        v->tsdf += lambda * (sum / count - v->tsdf);
+                    }
+                }
+            }
+        }
+    }
 }
 
 void TSDF::addGrids(float xmin, float ymin, float zmin, float xmax, float ymax, float zmax, float voxel_size, float sdf_trunc, float depth_trunc)
@@ -699,14 +474,6 @@ void TSDF::addGrids(float xmin, float ymin, float zmin, float xmax, float ymax, 
     else
     {
 
-    }
-}
-
-void TSDF::TSDF_Integration(const glm::mat3 K, const glm::mat4x3 Rt, float* red_map, float* green_map, float* blue_map, float* depth_map, float* weight_map, int width, int height)
-{
-    for(int i=0;i<grids_num;i++)
-    {
-        grids[i]->TSDF_Integration(K,Rt, red_map, green_map, blue_map, depth_map, weight_map,width,height);
     }
 }
 
@@ -744,27 +511,52 @@ void TSDF::Marching_Cubes()
 {
     for(int n=0;n<grids_num;n++)
     {
-        for(int i=0;i<grids[n]->x_length;i++)
+        auto& g = *grids[n];
+        g.Smooth_TSDF(5, 0.5f);
+        for (const auto& kv : g.get_blocks())
         {
-            for(int j=0;j<grids[n]->y_length;j++)
-            {
-                for(int k=0;k<grids[n]->z_length;k++)
-                {
-                    //go through every voxel grid
-                    grids[n]->setVoxel(vox,i,j,k);
-                    if(grids[n]->seen(vox)==0)
-                        continue;
-                    grids[n]->get_Voxel_Planes(vox,front,back,left,right,bottom,top);
+            uint64_t key = kv.first;
+            int bi = (int)((key >> 40) & 0xFFFFF);
+            int bj = (int)((key >> 20) & 0xFFFFF);
+            int bk = (int)(key & 0xFFFFF);
 
-                    //add lines to a voxel grid
-                    grids[n]->add_Plane_Lines(vox.lines,front);
-                    grids[n]->add_Plane_Lines(vox.lines,back);
-                    grids[n]->add_Plane_Lines(vox.lines,left);
-                    grids[n]->add_Plane_Lines(vox.lines,right);
-                    grids[n]->add_Plane_Lines(vox.lines,bottom);
-                    grids[n]->add_Plane_Lines(vox.lines,top);
-                    grids[n]->Searching_for_Triangles(points,triangles,colors,vox.lines);
-                    grids[n]->clear_Voxel(vox);
+            int i0 = bi * BLOCK_DIM;
+            int j0 = bj * BLOCK_DIM;
+            int k0 = bk * BLOCK_DIM;
+            int i1 = std::min(i0 + BLOCK_DIM, g.x_length);
+            int j1 = std::min(j0 + BLOCK_DIM, g.y_length);
+            int k1 = std::min(k0 + BLOCK_DIM, g.z_length);
+
+            for (int i = i0; i < i1; i++)
+            {
+                for (int j = j0; j < j1; j++)
+                {
+                    for (int k = k0; k < k1; k++)
+                    {
+                        g.setVoxel(vox, i, j, k);
+                        if (!g.seen(vox)) continue;
+
+                        bool all_pos = true, all_neg = true;
+                        Vertex* vs[8] = {vox.vert1, vox.vert2, vox.vert3,
+                                         vox.vert4, vox.vert5, vox.vert6,
+                                         vox.vert7, vox.vert8};
+                        for (int v = 0; v < 8; v++)
+                        {
+                            if (vs[v]->tsdf >= 0) all_neg = false;
+                            else all_pos = false;
+                        }
+                        if (all_pos || all_neg) continue;
+
+                        g.get_Voxel_Planes(vox, front, back, left, right, bottom, top);
+                        g.add_Plane_Lines(vox.lines, front);
+                        g.add_Plane_Lines(vox.lines, back);
+                        g.add_Plane_Lines(vox.lines, left);
+                        g.add_Plane_Lines(vox.lines, right);
+                        g.add_Plane_Lines(vox.lines, bottom);
+                        g.add_Plane_Lines(vox.lines, top);
+                        g.Searching_for_Triangles(points, triangles, colors, vox.lines);
+                        g.clear_Voxel(vox);
+                    }
                 }
             }
         }

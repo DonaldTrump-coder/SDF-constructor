@@ -5,10 +5,20 @@
 #include <iostream>
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
+#include <unordered_map> // hash container
+#include <memory>
+#include <mutex>
 
 namespace py = pybind11;
 
 const float SH_C0 = 0.28209479177387814f;
+static constexpr int BLOCK_DIM = 8; // 8³ voxels/block → 9³ vertices/block
+inline uint64_t make_block_key(int bi, int bj, int bk)
+{
+    return ((uint64_t)(bi & 0xFFFFF) << 40) |
+           ((uint64_t)(bj & 0xFFFFF) << 20) |
+           ((uint64_t)(bk & 0xFFFFF));
+} // block index -> 64-bit block key
 
 //Storing TSDF directly in the Vertices
 struct Vertex
@@ -21,7 +31,11 @@ struct Vertex
     float G=0;
     float B=0;
 };
-//顶点结构体，存储两个变量  Storing the TSDF and the weight
+//Storing the TSDF and the weight
+
+struct VertexBlock {
+    Vertex vertices[BLOCK_DIM + 1][BLOCK_DIM + 1][BLOCK_DIM + 1];
+};
 
 struct Line
 {
@@ -98,21 +112,28 @@ class Grids
 private:
     float voxel_size;
     float xmin, ymin, zmin;
-    Vertex* vertices;//索引所有顶点  index all the vertices
+    //Vertex* vertices; // index all the vertices
+
+    std::unordered_map<uint64_t, std::unique_ptr<VertexBlock>> blocks;
+    // sparse hash map to store the blocks
+
     float sdf_trunc;
     float depth_trunc;
     float back_sdf_trunc;
+
+    mutable std::mutex block_mutex;
+
 public:
-    int x_length;//格网x方向体素数(不是顶点数)
-    int y_length;//格网y方向体素数
-    int z_length;//格网z方向体素数
+    int x_length; // num of voxels in x direction
+    int y_length; // num of voxels in y direction
+    int z_length; // num of voxels in z direction
     Grids(float xmin, float ymin, float zmin, float xmax, float ymax, float zmax, float voxel_size);//Initialize boundaries and size
-    ~Grids();//clear the storage
+    ~Grids() = default; //clear the storage
     Vertex* get_vertex(int i, int j, int k);
+    const std::unordered_map<uint64_t, std::unique_ptr<VertexBlock>>& get_blocks() const { return blocks; } // return the blocks for marching cubes
     void Set_Param(float sdf_trunc,//max sdf
                    float depth_trunc//max depth
                 );//set other parameters
-    void TSDF_Integration(const glm::mat3 K, const glm::mat4x3 Rt, float* red_map, float* green_map, float* blue_map, float* depth_map, float* weight_map, int width, int height);
     void Gaussian_Integration(Gaussian& gs, float vox_scale);
     void setVoxel(Voxel& voxel, int i, int j, int k);//Set the vertices of a voxel
     void get_Voxel_Planes(Voxel& voxel, Plane& front, Plane& back, Plane& left, Plane& right, Plane& bottom, Plane& top);
@@ -122,8 +143,10 @@ public:
     bool seen(Voxel& voxel);
     bool Vertex_near_Gaus(Vertex* vert, Gaussian& gs, float vox_scale);
     bool get_DF_sign(float x, float y, float z, Gaussian& gs);
+
+    Vertex* get_vertex_ro(int i, int j, int k);
+    void Smooth_TSDF(int iterations = 5, float lambda = 0.5f);
 };
-//格网类
 
 class TSDF
 {
@@ -147,7 +170,6 @@ class TSDF
         std::vector<Color> colors;
     public:
         void addGrids(float xmin, float ymin, float zmin, float xmax, float ymax, float zmax, float voxel_size, float sdf_trunc, float depth_trunc);
-        void TSDF_Integration(const glm::mat3 K, const glm::mat4x3 Rt, float* red_map, float* green_map, float* blue_map, float* depth_map, float* weight_map, int width, int height);
         void Gaussian_Integration(const glm::vec3 means, const glm::vec3 sh, const glm::vec3 normal, const glm::vec3 u, const glm::vec3 v, const glm::vec2 scale, const float opacity, float vox_scale);
         void Marching_Cubes();
         void clearGrids();

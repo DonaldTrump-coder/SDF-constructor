@@ -1,4 +1,26 @@
-Gaussian-Splatting License  
+# License
+
+This repository contains code under two licenses:
+
+## Our Contributions — CC BY-NC-SA 4.0
+
+The following components are original work by the authors of **GSSA: Gaussian Surfels with Spatial Awareness for Surface Reconstruction** and are licensed under [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International](https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode):
+
+- `TSDF_forGS/`
+- `meshing_surfel_rasterization/`
+
+Copyright (c) 2026 Haojun Tang. All rights reserved for commercial use.
+
+## Upstream Code — Gaussian-Splatting License
+
+All other files in this repository are derived from
+[3D Gaussian Splatting](https://github.com/graphdeco-inria/gaussian-splatting)
+and [2D Gaussian Splatting](https://github.com/hbb1/2d-gaussian-splatting),
+and remain under their original license below.
+
+---
+
+Gaussian-Splatting License
 ===========================  
 
 **Inria** and **the Max Planck Institut for Informatik (MPII)** hold all the ownership rights on the *Software* named **gaussian-splatting**.  

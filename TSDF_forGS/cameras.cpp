@@ -7,7 +7,7 @@ glm::vec2 projectPointToPixel(const float x,
                             )
 {
     //glm::mat3x4 P_=glm::transpose(P);
-    glm::vec3 Pc_h = P * glm::vec4(x, y, z, 1.0);//摄像机矩阵乘以齐次坐标
+    glm::vec3 Pc_h = P * glm::vec4(x, y, z, 1.0);
     glm::vec2 uv;
     uv.x = Pc_h.x / Pc_h.z;
     uv.y = Pc_h.y / Pc_h.z;
